@@ -1,0 +1,7 @@
+# LeakGuard SIEM™ - Dependencies
+# Core (zero external deps for scanning engine)
+# Server uses Python stdlib http.server
+
+# GitHub App (JWT authentication)
+PyJWT>=2.8.0
+cryptography>=41.0.0

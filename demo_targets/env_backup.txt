@@ -1,0 +1,9 @@
+# Backup accidental de entorno (.env.backup) — objetivo SINTÉTICO para la demo.
+# Ninguno de estos valores es real: son placeholders para que el scanner los detecte.
+
+SLACK_BOT_TOKEN=xoxb-EXAMPLE-FAKE-TOKEN-FOR-DEMO-ONLY
+TWILIO_ACCOUNT_SID=ACexampleexampleexampleexample00
+TWILIO_AUTH_TOKEN=EXAMPLEFAKEAUTHTOKEN000000000000
+
+# El scanner también detecta claves privadas (RSA/PGP/OpenSSH) por su cabecera
+# "-----BEGIN ... PRIVATE KEY-----"; ver el patrón en src/scanner.py.

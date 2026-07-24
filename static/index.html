@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LeakGuard SIEM™ | AI Secrets Leak Hunter - Wazuh Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- SIEM Navigation Bar -->
+    <header class="siem-navbar">
+        <div class="nav-left">
+            <div class="siem-logo">
+                <span class="logo-shield">🛡️</span>
+                <span class="logo-text">LeakGuard <span class="logo-badge">SIEM™</span></span>
+            </div>
+            <div class="siem-breadcrumb">
+                <span>Threat Intelligence</span> / <span>Secrets Hunting Engine</span> / <span class="active-node">Console v1.0</span>
+            </div>
+        </div>
+        <div class="nav-right">
+            <div class="status-indicator">
+                <span class="pulse-dot active"></span>
+                <span class="status-text">AI ENGINE: ONLINE (Llama-3.3 / SOC-Heuristics)</span>
+            </div>
+            <button id="triggerScanBtn" class="btn-scan">
+                <span class="btn-icon">⚡</span> LAUNCH LIVE AI SCAN
+            </button>
+        </div>
+    </header>
+
+    <!-- Scan Progress Overlay -->
+    <div id="scanLoader" class="scan-loader hidden">
+        <div class="loader-box">
+            <div class="cyber-spinner"></div>
+            <h3>⚡ ANALIZANDO ARTEFACTOS CON IA...</h3>
+            <p>Calculando Entropía de Shannon & descartando falsos positivos en repositorios...</p>
+            <div class="progress-bar-container">
+                <div id="scanProgressFill" class="progress-bar-fill"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main Dashboard Container -->
+    <main class="dashboard-container">
+        
+        <!-- Executive KPI Cards Row -->
+        <section class="kpi-grid">
+            <div class="kpi-card glass-panel">
+                <div class="kpi-header">
+                    <span class="kpi-title">TOTAL ARTIFACTS SCANNED</span>
+                    <span class="kpi-icon">📁</span>
+                </div>
+                <div class="kpi-value" id="kpiScanned">412</div>
+                <div class="kpi-trend positive">✔ 100% Codebase Coverage</div>
+            </div>
+
+            <div class="kpi-card glass-panel">
+                <div class="kpi-header">
+                    <span class="kpi-title">AI NOISE REDUCTION RATE</span>
+                    <span class="kpi-icon">🤖</span>
+                </div>
+                <div class="kpi-value highlight-cyan" id="kpiNoiseReduction">98.4%</div>
+                <div class="kpi-trend positive">✔ 146 False Positives Filtered</div>
+            </div>
+
+            <div class="kpi-card glass-panel">
+                <div class="kpi-header">
+                    <span class="kpi-title">VERIFIED ACTIVE LEAKS</span>
+                    <span class="kpi-icon">🚨</span>
+                </div>
+                <div class="kpi-value highlight-red" id="kpiActiveLeaks">5</div>
+                <div class="kpi-trend alert">⚠️ Requires Immediate SOC Action</div>
+            </div>
+
+            <div class="kpi-card glass-panel risk-card">
+                <div class="kpi-header">
+                    <span class="kpi-title">SOC RISK LEVEL</span>
+                    <span class="kpi-icon">🔥</span>
+                </div>
+                <div class="risk-gauge-container">
+                    <div class="risk-score" id="kpiRiskScore">88<span>/100</span></div>
+                    <div class="risk-label critical-badge">CRITICAL RISK</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Wazuh SIEM Analytics Grid (Charts & Matrix) -->
+        <section class="analytics-grid">
+            
+            <!-- Severity Breakdown Widget -->
+            <div class="analytics-panel glass-panel">
+                <div class="panel-header">
+                    <h3>📊 SEVERITY BREAKDOWN (WAZUH SOC METRICS)</h3>
+                    <span class="panel-subtitle">Verified Threats by Impact Level</span>
+                </div>
+                <div class="severity-chart-container">
+                    <!-- SVG Donut Chart -->
+                    <div class="donut-wrapper">
+                        <svg class="donut-chart" viewBox="0 0 36 36">
+                            <path class="donut-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                            <path id="donutCritical" class="donut-segment critical" stroke-dasharray="40, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                            <path id="donutHigh" class="donut-segment high" stroke-dasharray="35, 100" stroke-dashoffset="-40" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                        </svg>
+                        <div class="donut-center">
+                            <span class="donut-number" id="donutTotal">5</span>
+                            <span class="donut-label">THREATS</span>
+                        </div>
+                    </div>
+                    <!-- Severity Legend -->
+                    <div class="severity-legend">
+                        <div class="legend-item">
+                            <span class="dot critical-dot"></span>
+                            <span class="legend-text">CRITICAL</span>
+                            <span class="legend-count" id="countCritical">2</span>
+                        </div>
+                        <div class="legend-item">
+                            <span class="dot high-dot"></span>
+                            <span class="legend-text">HIGH</span>
+                            <span class="legend-count" id="countHigh">2</span>
+                        </div>
+                        <div class="legend-item">
+                            <span class="dot medium-dot"></span>
+                            <span class="legend-text">MEDIUM</span>
+                            <span class="legend-count" id="countMedium">1</span>
+                        </div>
+                        <div class="legend-item">
+                            <span class="dot low-dot"></span>
+                            <span class="legend-text">LOW</span>
+                            <span class="legend-count" id="countLow">0</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Leak Type Categorization Matrix -->
+            <div class="analytics-panel glass-panel">
+                <div class="panel-header">
+                    <h3>⚡ LEAK TYPES & VECTORS MATRIX</h3>
+                    <span class="panel-subtitle">Categorization by Exposed Target Asset</span>
+                </div>
+                <div class="leak-types-list" id="leakTypesContainer">
+                    <!-- Progress bars injected by app.js -->
+                </div>
+            </div>
+        </section>
+
+        <!-- Live Threat Feed Table -->
+        <section class="events-section glass-panel">
+            <div class="panel-header flex-header">
+                <div>
+                    <h3>🚨 SIEM SECURITY EVENTS & DETECTED LEAKS</h3>
+                    <span class="panel-subtitle">Real-Time Threat Feed validated by AI Decision Engine</span>
+                </div>
+                <div class="table-controls">
+                    <input type="text" id="tableSearchInput" placeholder="🔍 Search by file, secret or type..." class="cyber-input">
+                    <select id="severityFilter" class="cyber-select">
+                        <option value="ALL">ALL SEVERITIES</option>
+                        <option value="CRITICAL">🔴 CRITICAL ONLY</option>
+                        <option value="HIGH">🟠 HIGH ONLY</option>
+                        <option value="MEDIUM">🔵 MEDIUM ONLY</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="table-responsive">
+                <table class="siem-table">
+                    <thead>
+                        <tr>
+                            <th>SEVERITY</th>
+                            <th>LEAK TYPE</th>
+                            <th>FILE LOCATION</th>
+                            <th>EXPOSED SECRET (MASKED)</th>
+                            <th>ENTROPY</th>
+                            <th>AI CONFIDENCE</th>
+                            <th>SOC ACTION</th>
+                        </tr>
+                    </thead>
+                    <tbody id="siemTableBody">
+                        <!-- Rows injected by app.js -->
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <!-- SOC Remediation & AI Analysis Modal -->
+    <div id="remediationModal" class="siem-modal-backdrop hidden">
+        <div class="siem-modal glass-panel">
+            <div class="modal-header">
+                <div class="modal-title">
+                    <span class="modal-shield">🚨</span>
+                    <div>
+                        <h3 id="modalLeakType">Cloud Credentials Exposure</h3>
+                        <span id="modalSeverityBadge" class="badge critical">CRITICAL SEVERITY</span>
+                    </div>
+                </div>
+                <button id="closeModalBtn" class="modal-close">&times;</button>
+            </div>
+
+            <div class="modal-body">
+                <div class="info-group">
+                    <label>📍 COMPROMISED ARTIFACT LOCATION</label>
+                    <div class="code-pill" id="modalFilePath">app/config/aws.js:L42</div>
+                </div>
+
+                <div class="info-group">
+                    <label>🤖 AI DECISION ENGINE ANALYSIS</label>
+                    <div class="ai-analysis-box" id="modalAiAnalysis">
+                        Evaluando contexto del código...
+                    </div>
+                </div>
+
+                <div class="info-group">
+                    <label>🛠️ AUTOMATED SOC REMEDIATION RUNBOOK</label>
+                    <p class="hint-text">Ejecuta inmediatamente estos comandos en tu terminal para revocar y purgar el secreto:</p>
+                    <div class="terminal-box">
+                        <div class="terminal-header">
+                            <span>TERMINAL // DEVSECOPS RUNBOOK</span>
+                            <button id="copyRunbookBtn" class="btn-copy">📋 COPY RUNBOOK</button>
+                        </div>
+                        <pre><code id="modalRemediationCode">git filter-repo ...</code></pre>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button id="resolveTicketBtn" class="btn-resolve">✔ MARK RESOLVED & EXPORT SOC TICKET</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
