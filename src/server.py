@@ -2,17 +2,17 @@ import os
 import sys
 import json
 from datetime import datetime, timezone
-from http.server import HTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+from urllib.parse import urlparse
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-from src.scanner import RawScanner
+from src.scanner import RawScanner, mask_secret, risk_score
 from src.ai_engine import AIDecisionEngine
-from src.github_app import GitHubApp
+from src.github_app import GitHubIntegration
 from src.live_validator import LiveValidator
 
 # Directorio raíz del proyecto
@@ -22,6 +22,30 @@ DEMO_DIR = os.path.join(ROOT_DIR, "demo_targets")
 
 # Almacén temporal en memoria para reportes de escaneo
 SCAN_HISTORY = []
+
+# Los payloads de webhook de GitHub llegan a 25 MB como máximo
+MAX_BODY = 25 * 1024 * 1024
+
+
+def load_env(path: str = os.path.join(ROOT_DIR, ".env")) -> None:
+    """Carga pares KEY=VALUE de .env sin pisar variables ya definidas."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def allowed_scan_path(path: str) -> bool:
+    """Sólo se escanea dentro de LEAKGUARD_SCAN_ROOT; sin configurarlo, nada."""
+    root = os.environ.get("LEAKGUARD_SCAN_ROOT", "").strip()
+    if not root or not path:
+        return False
+    root, path = os.path.realpath(root), os.path.realpath(path)
+    return os.path.isdir(path) and os.path.commonpath([root, path]) == root
+
 
 def run_demo_scan(target_dir: str = DEMO_DIR) -> dict:
     """Ejecuta un escaneo sobre la carpeta indicada (o demo_targets) y clasifica con IA."""
@@ -40,10 +64,9 @@ def run_demo_scan(target_dir: str = DEMO_DIR) -> dict:
         if eval_result.get("is_false_positive", False):
             false_positives_count += 1
         else:
-            # Enmascarar el secreto para mostrar en el SIEM
-            raw = cand.get("raw_match", "")
-            masked = raw[:4] + "*" * max(4, len(raw)-8) + raw[-4:] if len(raw) > 8 else "****"
-            
+            # Enmascarar el secreto para mostrar
+            masked = mask_secret(cand.get("raw_match", ""))
+
             leak_entry = {
                 "id": f"leak_{len(verified_leaks)+1}",
                 "pattern_name": cand.get("pattern_name"),
@@ -102,7 +125,7 @@ def run_demo_scan(target_dir: str = DEMO_DIR) -> dict:
             "false_positives_filtered": false_positives_count,
             "noise_reduction_rate": f"{noise_reduction}%",
             "active_leaks": len(verified_leaks),
-            "risk_score": 88 if sev_counts["CRITICAL"] > 0 else 65
+            "risk_score": risk_score(sev_counts)
         },
         "severity_breakdown": sev_counts,
         "leak_type_breakdown": type_counts,
@@ -111,118 +134,92 @@ def run_demo_scan(target_dir: str = DEMO_DIR) -> dict:
     SCAN_HISTORY.append(report)
     return report
 
-class SIEMRequestHandler(SimpleHTTPRequestHandler):
+class LeakGuardHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
-    def _send_cors_headers(self):
-        """Agrega cabeceras CORS a la respuesta."""
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Hub-Signature-256, X-GitHub-Event')
-
-    def do_OPTIONS(self):
-        """Maneja peticiones preflight CORS."""
-        self.send_response(204)
-        self._send_cors_headers()
+    def _send_json(self, code: int, data: dict) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> bytes | None:
+        """Lee el cuerpo; responde el error y devuelve None si el tamaño no es válido."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            self._send_json(413, {"error": "Invalid body size"})
+            return None
+        return self.rfile.read(length)
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/status":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._send_cors_headers()
-            self.end_headers()
-            github_app = GitHubApp()
-            self.wfile.write(json.dumps({
+        path = urlparse(self.path).path
+        if path == "/api/status":
+            github = GitHubIntegration()
+            self._send_json(200, {
                 "status": "ONLINE",
-                "engine": "LeakGuard SIEM v2.0.0",
-                "github_app": {
-                    "configured": github_app.app_id is not None,
-                    "app_id": github_app.app_id
-                }
-            }).encode("utf-8"))
-            return
-
-        if parsed.path == "/api/scans/latest":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._send_cors_headers()
-            self.end_headers()
+                "engine": "LeakGuard v2.0.0",
+                "github": {"configured": bool(github.github_token and github.webhook_secret)},
+            })
+        elif path == "/api/scans/latest":
             if not SCAN_HISTORY:
                 run_demo_scan()
-            self.wfile.write(json.dumps(SCAN_HISTORY[-1]).encode("utf-8"))
-            return
-
-        super().do_GET()
+            self._send_json(200, SCAN_HISTORY[-1])
+        else:
+            super().do_GET()
 
     def do_POST(self):
-        parsed = urlparse(self.path)
+        path = urlparse(self.path).path
+        if path not in ("/api/github/webhook", "/api/scan/trigger", "/api/scan/path"):
+            self._send_json(404, {"error": "Not found"})
+            return
+        # Exigir JSON obliga al navegador a un preflight que este servidor no responde:
+        # así otra página abierta no puede disparar escaneos.
+        if self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"error": "Content-Type must be application/json"})
+            return
+        body = self._read_body()
+        if body is None:
+            return
 
-        if parsed.path == "/api/github/webhook":
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length)
-
-            # Verificar firma del webhook
-            signature = self.headers.get('X-Hub-Signature-256', '')
-            event_type = self.headers.get('X-GitHub-Event', '')
-
-            github_app = GitHubApp()
-
-            if github_app.webhook_secret and not github_app.verify_webhook_signature(body, signature):
-                self.send_response(401)
-                self.send_header("Content-Type", "application/json")
-                self._send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Invalid signature"}).encode("utf-8"))
+        github = GitHubIntegration()
+        if path == "/api/github/webhook":
+            if not github.webhook_secret:
+                self._send_json(503, {"error": "GITHUB_WEBHOOK_SECRET is not configured"})
                 return
-
-            payload = json.loads(body.decode('utf-8'))
-            result = github_app.handle_webhook(event_type, payload)
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._send_cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode("utf-8"))
-            return
-
-        if parsed.path == "/api/scan/trigger":
-            # Disparar escaneo en tiempo real
-            report = run_demo_scan()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._send_cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(report).encode("utf-8"))
-            return
-
-        if parsed.path == "/api/scan/path":
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(content_length).decode('utf-8'))
-            target_path = body.get('path', '')
-            if not target_path or not os.path.exists(target_path):
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self._send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Invalid path"}).encode("utf-8"))
+            if not github.verify_webhook_signature(body, self.headers.get("X-Hub-Signature-256", "")):
+                self._send_json(401, {"error": "Invalid signature"})
                 return
-            report = run_demo_scan(target_dir=target_path)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._send_cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(report).encode("utf-8"))
+        elif path == "/api/scan/trigger":
+            self._send_json(200, run_demo_scan())
             return
 
-        self.send_response(404)
-        self.end_headers()
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "Invalid JSON"})
+            return
+
+        if path == "/api/github/webhook":
+            self._send_json(200, github.handle_webhook(self.headers.get("X-GitHub-Event", ""), payload))
+            return
+        target = payload.get("path")
+        if not isinstance(target, str) or not allowed_scan_path(target):
+            self._send_json(403, {"error": "Path is outside LEAKGUARD_SCAN_ROOT"})
+            return
+        self._send_json(200, run_demo_scan(target_dir=target))
 
 def main():
+    load_env()
     port = int(os.environ.get("SERVER_PORT", 8080))
-    host = os.environ.get("SERVER_HOST", "0.0.0.0")
+    host = os.environ.get("SERVER_HOST", "127.0.0.1")
     
     # Pre-ejecutar un escaneo demo al iniciar para tener datos listos
     run_demo_scan()
@@ -231,7 +228,7 @@ def main():
     ports_to_try = [port, 8585, 8088, 8081, 5000, 3000] if "SERVER_PORT" not in os.environ else [port]
     for p in ports_to_try:
         try:
-            server = HTTPServer((host, p), SIEMRequestHandler)
+            server = ThreadingHTTPServer((host, p), LeakGuardHandler)
             port = p
             break
         except (OSError, PermissionError) as e:
@@ -239,23 +236,23 @@ def main():
                 raise e
             continue
 
-    github_app = GitHubApp()
-    gh_status = "CONFIGURED" if github_app.app_id else "NOT CONFIGURED"
+    github = GitHubIntegration()
+    gh_status = "CONFIGURED" if github.github_token and github.webhook_secret else "NOT CONFIGURED"
 
     print("====================================================================")
-    print(" 🛡️  LeakGuard SIEM™ // AI Secrets Leak Hunter v2.0.0")
+    print(" 🛡️  LeakGuard // AI Secrets Leak Hunter v2.0.0")
     print("====================================================================")
-    print(f" [*] SIEM Dashboard disponible en : http://localhost:{port}")
+    print(f" [*] Panel disponible en          : http://localhost:{port}")
     print(f" [*] API Endpoint                 : http://localhost:{port}/api/scans/latest")
-    print(f" [*] GitHub App Webhook           : http://localhost:{port}/api/github/webhook")
-    print(f" [*] GitHub App Status            : {gh_status}")
-    print(" [*] Presiona Ctrl+C para detener el servidor SOC.")
+    print(f" [*] GitHub Webhook               : http://localhost:{port}/api/github/webhook")
+    print(f" [*] GitHub Status                : {gh_status}")
+    print(" [*] Presiona Ctrl+C para detener el servidor.")
     print("====================================================================")
     
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n [!] Servidor SIEM detenido.")
+        print("\n [!] Servidor detenido.")
         server.server_close()
 
 if __name__ == "__main__":

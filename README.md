@@ -1,37 +1,50 @@
-# LeakGuard SIEM
+# LeakGuard
 
-Detección de fugas de credenciales en código, con un motor de decisión por IA que
-recorta los falsos positivos (tests, mocks, documentación) antes de alertar.
-Interfaz oscura estilo SIEM (Wazuh-like) con runbooks de remediación.
+Escáner de credenciales filtradas en código, con triage de falsos positivos y un panel
+web. Proyecto de aprendizaje: para uso en producción, mirá
+[gitleaks](https://github.com/gitleaks/gitleaks) o
+[TruffleHog](https://github.com/trufflesecurity/trufflehog).
 
 ## Qué hace
 
-- **Scanner (`src/scanner.py`)** — regex + entropía de Shannon para detectar
-  cloud credentials (AWS/GCP), connection strings (Postgres/Mongo/Redis),
-  private keys (RSA/PGP), API tokens (Stripe/Slack/GitHub) y JWT.
-- **AI Decision Engine (`src/ai_engine.py`)** — evalúa el contexto (líneas vecinas,
-  nombre de archivo, nombre de variable) para clasificar un hallazgo como falso
-  positivo, asignar severidad (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`) y generar un
-  runbook de remediación. Backends: Groq API u Ollama local.
-- **Consola SIEM (`static/`)** — panel dark con breakdown de severidad, matriz de
-  tipos de fuga y remediación copiable a la terminal.
+- **Scanner (`src/scanner.py`)**: regex para claves de AWS y GCP, conexiones a bases de
+  datos, claves privadas (RSA, EC, OpenSSH, PKCS#8, PGP), tokens de Stripe, Slack, GitHub,
+  Twilio y OpenAI, y JWT.
+- **Triage (`src/ai_engine.py`)**: decide si es un falso positivo, asigna severidad y
+  sugiere cómo remediarlo. Usa Groq, un modelo local de Ollama o heurísticas propias.
+  Al modelo nunca le llega el secreto completo.
+- **GitHub (`src/github_app.py`)**: recibe el webhook de un PR, escanea los archivos
+  cambiados y publica un commit status y un comentario. Si no pudo leer algún archivo,
+  el status queda en `error`, no en verde.
+- **Panel (`static/`)**: hallazgos por severidad y tipo.
 
 ## Uso
 
+Requiere Python 3.10 o superior, sin dependencias.
+
 ```bash
-pip install -r requirements.txt
-cp .env.example .env        # opcional: GROQ_API_KEY para el motor IA
+cp .env.example .env        # opcional
 python -m src.server
 # http://localhost:8080
 ```
 
-Sin API key el motor cae a heurísticas locales; con `GROQ_API_KEY` usa el LLM.
+El panel arranca con `demo_targets/`, que tiene secretos **falsos** a propósito. Para
+escanear otra carpeta:
 
-## Nota
+```bash
+LEAKGUARD_SCAN_ROOT=~/proyectos python -m src.server
+curl -H 'Content-Type: application/json' -d '{"path":"/home/vos/proyectos/app"}' \
+  http://localhost:8080/api/scan/path
+```
 
-`demo_targets/` contiene secretos **sintéticos** (falsos) a propósito: son el
-objetivo de prueba del scanner, no credenciales reales.
+## Pruebas
 
-## Stack
+```bash
+python -m unittest -v
+```
 
-Python · Flask · Groq / Ollama · regex + entropía de Shannon · HTML/CSS/JS
+## Límites
+
+- Sólo mira el contenido actual, no el historial de Git.
+- No tiene login: escucha en `127.0.0.1`.
+- Los archivos de más de 1 MB de un PR no se escanean; el status lo avisa.

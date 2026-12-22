@@ -6,30 +6,23 @@ import base64
 import urllib.request
 import urllib.error
 import urllib.parse
-import tempfile
-import shutil
 import time
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
-from src.scanner import RawScanner
+from src.scanner import RawScanner, mask_secret, risk_score
 from src.ai_engine import AIDecisionEngine
 
-# Importación condicional de LiveValidator (módulo en desarrollo)
-try:
-    from src.live_validator import LiveValidator
-    _HAS_LIVE_VALIDATOR = True
-except ImportError:
-    _HAS_LIVE_VALIDATOR = False
+from src.live_validator import LiveValidator
 
 
-class GitHubApp:
+class GitHubIntegration:
     """
-    Integración GitHub App para LeakGuard SIEM™.
+    Integración con GitHub para LeakGuard.
 
     Escanea Pull Requests en busca de secretos filtrados, publica los resultados
-    como Check Runs y comentarios en el PR. Soporta autenticación vía Personal
-    Access Token (PAT) o GitHub App Installation Token.
+    como commit status y comentario en el PR. Usa un token personal: los Check
+    Runs sólo los puede crear una GitHub App.
     """
 
     # ── Mapa de emojis de severidad para reportes markdown ──────────────
@@ -40,15 +33,12 @@ class GitHubApp:
         "LOW": "🟢",
     }
 
-    # ── Severidades que implican conclusión 'failure' en un Check Run ───
+    # ── Severidades que implican conclusión 'failure' en el commit status ───
     _BLOCKING_SEVERITIES = {"CRITICAL", "HIGH"}
 
     def __init__(self) -> None:
         """Inicializa la instancia leyendo credenciales desde variables de entorno."""
-        self.app_id: str = os.environ.get("GITHUB_APP_ID", "")
         self.webhook_secret: str = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-        self.private_key_path: str = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
-        # Para configuración inicial, también soportar autenticación por PAT
         self.github_token: str = os.environ.get("GITHUB_TOKEN", "")
 
     # ────────────────────────────────────────────────────────────────────
@@ -140,14 +130,13 @@ class GitHubApp:
         4. Escanear cada archivo con ``RawScanner.scan_file()``.
         5. Filtrar falsos positivos con ``AIDecisionEngine.evaluate_candidate()``.
         6. Opcionalmente validar en vivo con ``LiveValidator.validate_secret()``.
-        7. Publicar resultados como Check Run y comentario en el PR.
+        7. Publicar resultados como commit status y comentario en el PR.
 
         Args:
             payload: Payload completo del evento ``pull_request``.
 
         Returns:
-            Reporte de escaneo enriquecido con resultados de Check Run y
-            comentario.
+            Reporte de escaneo con el resultado del commit status y del comentario.
         """
         pr = payload.get("pull_request", {})
         repo_info = payload.get("repository", {})
@@ -165,10 +154,10 @@ class GitHubApp:
         report = self.scan_pr_files(owner, repo_name, pr_number, head_sha)
 
         # Publicar resultados
-        check_result = self.create_check_run(owner, repo_name, head_sha, report)
+        status_result = self.create_commit_status(owner, repo_name, head_sha, report)
         comment_result = self.post_pr_comment(owner, repo_name, pr_number, report)
 
-        report["check_run"] = check_result
+        report["commit_status"] = status_result
         report["pr_comment"] = comment_result
 
         return report
@@ -229,6 +218,9 @@ class GitHubApp:
 
         Returns:
             Lista de diccionarios con información de cada archivo cambiado.
+
+        Raises:
+            Exception: si no se pudo leer la lista completa.
         """
         all_files: List[dict] = []
         page = 1
@@ -239,23 +231,18 @@ class GitHubApp:
                 f"/repos/{owner}/{repo}/pulls/{pr_number}/files"
                 f"?per_page={per_page}&page={page}"
             )
-            try:
-                result = self._github_api_request("GET", endpoint)
-            except Exception as exc:
-                print(f"[!] Error obteniendo archivos del PR: {exc}")
-                break
-
+            result = self._github_api_request("GET", endpoint)
             if not isinstance(result, list):
-                break
+                raise RuntimeError("GitHub no devolvió la lista de archivos del PR.")
 
             all_files.extend(result)
 
             if len(result) < per_page:
                 break
             page += 1
-            # Límite de seguridad: máximo 30 páginas (3000 archivos)
+            # GitHub corta en 3000 archivos: más allá no se puede ver el PR entero.
             if page > 30:
-                break
+                raise RuntimeError("El PR supera los 3000 archivos que devuelve GitHub.")
 
         return all_files
 
@@ -290,6 +277,8 @@ class GitHubApp:
 
         if not isinstance(result, dict):
             return None
+        if result.get("type") != "file" or result.get("size") == 0:
+            return ""  # submódulo, symlink o archivo vacío: no hay contenido que escanear
 
         encoding = result.get("encoding", "")
         content_raw = result.get("content", "")
@@ -311,8 +300,7 @@ class GitHubApp:
         """
         Pipeline completo: obtener archivos → escanear → filtrar con IA → validar → reportar.
 
-        Crea un directorio temporal, descarga los archivos modificados del PR,
-        los escanea con ``RawScanner``, filtra falsos positivos con
+        Descarga los archivos modificados del PR, los escanea con ``RawScanner``, filtra falsos positivos con
         ``AIDecisionEngine``, y opcionalmente valida con ``LiveValidator``.
 
         Args:
@@ -324,10 +312,12 @@ class GitHubApp:
         Returns:
             Diccionario de reporte compatible con el formato de ``server.py``.
         """
-        changed_files = self.get_pr_changed_files(owner, repo, pr_number)
-
-        if not changed_files:
-            return self._empty_report(owner, repo, pr_number, head_sha)
+        try:
+            changed_files = self.get_pr_changed_files(owner, repo, pr_number)
+        except Exception as exc:
+            print(f"[!] Error obteniendo archivos del PR: {exc}")
+            return self._scan_file_list(owner, repo, [], head_sha, pr_number=pr_number,
+                                        unscanned=["(lista de archivos del PR)"])
 
         # Filtrar archivos binarios y eliminados
         scannable = [
@@ -346,9 +336,10 @@ class GitHubApp:
         file_paths: List[str],
         ref: str,
         pr_number: Optional[int] = None,
+        unscanned: Optional[List[str]] = None,
     ) -> dict:
         """
-        Escanea una lista de archivos descargándolos a un directorio temporal.
+        Descarga y escanea en memoria una lista de archivos.
 
         Args:
             owner: Propietario del repositorio.
@@ -356,88 +347,59 @@ class GitHubApp:
             file_paths: Rutas de los archivos a escanear.
             ref: Referencia Git para descargar el contenido.
             pr_number: Número de PR (opcional, para metadatos del reporte).
+            unscanned: Lo que ya se sabe que no se pudo revisar.
 
         Returns:
             Diccionario de reporte con resultados del escaneo.
         """
-        tmp_dir = tempfile.mkdtemp(prefix="leakguard_scan_")
+        unscanned = list(unscanned or [])
         verified_leaks: List[Dict[str, Any]] = []
         false_positives_count = 0
         files_scanned = 0
         live_validated_count = 0
+        live_validate = os.environ.get("LEAKGUARD_LIVE_VALIDATE", "false").lower() == "true"
 
-        try:
-            for file_path in file_paths:
-                if self._is_binary_extension(file_path):
+        for file_path in file_paths:
+            if self._is_binary_extension(file_path):
+                continue
+
+            content = self.get_file_content(owner, repo, file_path, ref)
+            if content is None:
+                unscanned.append(file_path)
+                continue
+
+            files_scanned += 1
+            raw_candidates = RawScanner.scan_text(content, file_path)
+
+            for candidate in raw_candidates:
+                # Paso 5: Filtrar con AIDecisionEngine
+                eval_result = AIDecisionEngine.evaluate_candidate(candidate)
+
+                if eval_result.get("is_false_positive", False):
+                    false_positives_count += 1
                     continue
 
-                content = self.get_file_content(owner, repo, file_path, ref)
-                if content is None:
-                    continue
+                # Paso 6: Validar en vivo sólo si está habilitado
+                live_status = "NO_VALIDADO"
+                if live_validate:
+                    live_status = LiveValidator.validate_secret(candidate)["validation_status"]
+                    live_validated_count += 1
 
-                # Escribir contenido a un archivo temporal preservando estructura
-                safe_name = file_path.replace("/", "_").replace("\\", "_")
-                tmp_file = os.path.join(tmp_dir, safe_name)
-
-                try:
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        f.write(content)
-                except OSError:
-                    continue
-
-                files_scanned += 1
-
-                # Paso 4: Escanear con RawScanner
-                raw_candidates = RawScanner.scan_file(tmp_file)
-
-                for candidate in raw_candidates:
-                    # Sobrescribir file_path con la ruta real del repo
-                    candidate["file_path"] = file_path
-
-                    # Paso 5: Filtrar con AIDecisionEngine
-                    eval_result = AIDecisionEngine.evaluate_candidate(candidate)
-
-                    if eval_result.get("is_false_positive", False):
-                        false_positives_count += 1
-                        continue
-
-                    # Paso 6: Validar con LiveValidator (si está disponible)
-                    live_status = "NO_VALIDADO"
-                    if _HAS_LIVE_VALIDATOR:
-                        try:
-                            validation = LiveValidator.validate_secret(candidate)
-                            live_status = validation.get("status", "NO_VALIDADO")
-                            live_validated_count += 1
-                        except Exception as exc:
-                            print(f"[!] LiveValidator falló para candidato: {exc}")
-
-                    # Enmascarar el secreto
-                    raw = candidate.get("raw_match", "")
-                    masked = (
-                        raw[:4] + "*" * max(4, len(raw) - 8) + raw[-4:]
-                        if len(raw) > 8
-                        else "****"
-                    )
-
-                    verified_leaks.append({
-                        "id": f"leak_{len(verified_leaks) + 1}",
-                        "pattern_name": candidate.get("pattern_name"),
-                        "leak_type": eval_result.get("leak_type", candidate.get("leak_type")),
-                        "severity": eval_result.get("severity", candidate.get("default_severity")),
-                        "file_path": file_path,
-                        "line_number": candidate.get("line_number"),
-                        "masked_secret": masked,
-                        "entropy": candidate.get("entropy"),
-                        "confidence": eval_result.get("confidence", 0.99),
-                        "ai_analysis": eval_result.get("ai_analysis", ""),
-                        "remediation_steps": eval_result.get("remediation_steps", ""),
-                        "live_validation": live_status,
-                        "status": "ACTIVE",
-                    })
-        finally:
-            # Paso 7 previo: Limpiar directorio temporal
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
+                verified_leaks.append({
+                    "id": f"leak_{len(verified_leaks) + 1}",
+                    "pattern_name": candidate.get("pattern_name"),
+                    "leak_type": eval_result.get("leak_type", candidate.get("leak_type")),
+                    "severity": eval_result.get("severity", candidate.get("default_severity")),
+                    "file_path": file_path,
+                    "line_number": candidate.get("line_number"),
+                    "masked_secret": mask_secret(candidate["raw_match"]),
+                    "entropy": candidate.get("entropy"),
+                    "confidence": eval_result.get("confidence", 0.99),
+                    "ai_analysis": eval_result.get("ai_analysis", ""),
+                    "remediation_steps": eval_result.get("remediation_steps", ""),
+                    "live_validation": live_status,
+                    "status": "ACTIVE",
+                })
         return self._build_report(
             owner=owner,
             repo=repo,
@@ -447,58 +409,38 @@ class GitHubApp:
             false_positives_count=false_positives_count,
             verified_leaks=verified_leaks,
             live_validated_count=live_validated_count,
+            unscanned=unscanned,
         )
 
     # ────────────────────────────────────────────────────────────────────
-    # Check Run
+    # Commit status
     # ────────────────────────────────────────────────────────────────────
 
-    def create_check_run(self, owner: str, repo: str, head_sha: str, report: dict) -> dict:
+    def create_commit_status(self, owner: str, repo: str, head_sha: str, report: dict) -> dict:
         """
-        Crea un GitHub Check Run con los resultados del escaneo.
+        Publica el resultado como commit status (el detalle va en el comentario).
 
-        La conclusión será ``failure`` sólo si se encuentran fugas de
-        severidad CRITICAL o HIGH. De lo contrario será ``success``.
-
-        Args:
-            owner: Propietario del repositorio.
-            repo: Nombre del repositorio.
-            head_sha: SHA del commit a asociar al Check Run.
-            report: Reporte de escaneo generado por ``scan_pr_files()``.
-
-        Returns:
-            Respuesta de la API de GitHub o diccionario de error.
+        ``failure`` si hay fugas CRITICAL o HIGH, ``error`` si no se pudo revisar
+        todo, ``success`` sólo si se revisó todo y no hay fugas bloqueantes.
         """
-        severity_breakdown = report.get("severity_breakdown", {})
-        has_blocking = any(
-            severity_breakdown.get(sev, 0) > 0 for sev in self._BLOCKING_SEVERITIES
-        )
+        blocking = sum(report["severity_breakdown"].get(sev, 0) for sev in self._BLOCKING_SEVERITIES)
+        leaks = report["metrics"]["active_leaks"]
+        unscanned = len(report["unscanned"])
 
-        conclusion = "failure" if has_blocking else "success"
-        summary = self._format_check_summary(report)
+        if blocking:
+            state, description = "failure", f"{leaks} posibles secretos filtrados"
+        elif unscanned:
+            state, description = "error", f"Escaneo incompleto: {unscanned} sin revisar"
+        elif leaks:
+            state, description = "success", f"{leaks} hallazgos de baja severidad"
+        else:
+            state, description = "success", "Sin secretos detectados"
 
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        data = {
-            "name": "LeakGuard SIEM™ — Secrets Scanner",
-            "head_sha": head_sha,
-            "status": "completed",
-            "conclusion": conclusion,
-            "completed_at": now,
-            "output": {
-                "title": (
-                    f"🔴 {report.get('metrics', {}).get('active_leaks', 0)} secretos filtrados detectados"
-                    if has_blocking
-                    else "✅ Sin secretos filtrados detectados"
-                ),
-                "summary": summary,
-            },
-        }
-
+        data = {"state": state, "description": description, "context": "leakguard/secrets"}
         try:
-            return self._github_api_request("POST", f"/repos/{owner}/{repo}/check-runs", data)
+            return self._github_api_request("POST", f"/repos/{owner}/{repo}/statuses/{head_sha}", data)
         except Exception as exc:
-            print(f"[!] Error creando Check Run: {exc}")
+            print(f"[!] Error publicando commit status: {exc}")
             return {"status": "error", "reason": str(exc)}
 
     # ────────────────────────────────────────────────────────────────────
@@ -536,59 +478,6 @@ class GitHubApp:
     # Formateo de reportes markdown
     # ────────────────────────────────────────────────────────────────────
 
-    def _format_check_summary(self, report: dict) -> str:
-        """
-        Formatea los resultados del escaneo como markdown para el resumen del Check Run.
-
-        Args:
-            report: Reporte de escaneo completo.
-
-        Returns:
-            Cadena markdown con el resumen.
-        """
-        metrics = report.get("metrics", {})
-        events = report.get("events", [])
-        sev = report.get("severity_breakdown", {})
-
-        lines = [
-            "## 🛡️ LeakGuard SIEM™ — Resultado del Escaneo",
-            "",
-            f"- **Archivos escaneados:** {metrics.get('files_scanned', 0)}",
-            f"- **Secretos detectados:** {metrics.get('active_leaks', 0)}",
-            f"- **Falsos positivos filtrados:** {metrics.get('false_positives_filtered', 0)}",
-            "",
-        ]
-
-        if metrics.get("active_leaks", 0) > 0:
-            lines.append("### Desglose por Severidad")
-            lines.append("")
-            for sev_name in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-                count = sev.get(sev_name, 0)
-                if count > 0:
-                    emoji = self._SEVERITY_EMOJI.get(sev_name, "⚪")
-                    lines.append(f"- {emoji} **{sev_name}:** {count}")
-            lines.append("")
-            lines.append("### Hallazgos")
-            lines.append("")
-            lines.append("| # | Severidad | Archivo | Línea | Tipo |")
-            lines.append("|---|-----------|---------|-------|------|")
-            for i, event in enumerate(events, start=1):
-                emoji = self._SEVERITY_EMOJI.get(event.get("severity", "LOW"), "⚪")
-                lines.append(
-                    f"| {i} | {emoji} {event.get('severity')} "
-                    f"| `{event.get('file_path')}` "
-                    f"| {event.get('line_number')} "
-                    f"| {event.get('leak_type')} |"
-                )
-        else:
-            lines.append("✅ **Sin secretos filtrados detectados.** ¡Buen trabajo!")
-
-        lines.append("")
-        lines.append("---")
-        lines.append("*Powered by LeakGuard SIEM™*")
-
-        return "\n".join(lines)
-
     def _format_pr_comment(self, report: dict) -> str:
         """
         Formatea los resultados del escaneo como comentario markdown para el PR.
@@ -608,7 +497,7 @@ class GitHubApp:
         sev = report.get("severity_breakdown", {})
 
         lines = [
-            "## 🛡️ LeakGuard SIEM™ — Escaneo de Secretos",
+            "## 🛡️ LeakGuard — Escaneo de Secretos",
             "",
             "<details>",
             "<summary>📊 <strong>Resumen del escaneo</strong></summary>",
@@ -623,6 +512,13 @@ class GitHubApp:
             "</details>",
             "",
         ]
+
+        if report.get("unscanned"):
+            lines.append("### ⚠️ Escaneo incompleto")
+            lines.append("")
+            lines.append("No se pudieron revisar:")
+            lines.extend(f"- `{name}`" for name in report["unscanned"][:50])
+            lines.append("")
 
         if metrics.get("active_leaks", 0) > 0:
             # Resumen de severidades
@@ -646,9 +542,10 @@ class GitHubApp:
                 emoji = self._SEVERITY_EMOJI.get(event.get("severity", "LOW"), "⚪")
                 live = event.get("live_validation", "NO_VALIDADO")
                 status_badge = {
-                    "ACTIVO": "🔓 Activo",
-                    "REVOCADO": "🔒 Revocado",
-                    "INVÁLIDO": "❌ Inválido",
+                    "ACTIVE": "🔓 Activo",
+                    "REVOKED": "🔒 Revocado",
+                    "UNKNOWN": "❔ Sin determinar",
+                    "ERROR": "⚠️ Error al validar",
                     "NO_VALIDADO": "⏳ No validado",
                 }.get(live, f"⏳ {live}")
 
@@ -686,7 +583,7 @@ class GitHubApp:
                 lines.append("")
 
             lines.append("</details>")
-        else:
+        elif not report.get("unscanned"):
             lines.append(
                 "### ✅ ¡Sin secretos filtrados!\n\n"
                 "No se detectaron secretos filtrados en los archivos modificados. "
@@ -696,7 +593,7 @@ class GitHubApp:
         lines.append("")
         lines.append("---")
         lines.append(
-            "*Powered by [LeakGuard SIEM™](https://github.com/topics/leakguard) "
+            "*Powered by [LeakGuard](https://github.com/topics/leakguard) "
             "— Motor de escaneo heurístico + IA con validación en vivo*"
         )
 
@@ -713,7 +610,7 @@ class GitHubApp:
         Realiza una solicitud autenticada a la API de GitHub.
 
         Gestiona automáticamente:
-        - Autenticación con token (PAT o Installation Token).
+        - Autenticación con token personal.
         - Header ``User-Agent`` requerido por GitHub.
         - Rate limiting con reintento automático (hasta 1 reintento).
         - Serialización / deserialización JSON.
@@ -741,7 +638,7 @@ class GitHubApp:
         headers = {
             "Authorization": f"Bearer {self.github_token}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": "LeakGuard-SIEM/1.0",
+            "User-Agent": "LeakGuard/1.0",
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
@@ -817,6 +714,7 @@ class GitHubApp:
         false_positives_count: int,
         verified_leaks: List[Dict[str, Any]],
         live_validated_count: int,
+        unscanned: List[str],
     ) -> dict:
         """
         Construye el diccionario de reporte final con formato compatible con ``server.py``.
@@ -830,6 +728,7 @@ class GitHubApp:
             false_positives_count: Cantidad de falsos positivos descartados.
             verified_leaks: Lista de fugas verificadas.
             live_validated_count: Cantidad de validaciones en vivo realizadas.
+            unscanned: Archivos que no se pudieron revisar.
 
         Returns:
             Diccionario de reporte completo.
@@ -854,16 +753,6 @@ class GitHubApp:
             else:
                 type_counts["API & SaaS Tokens"] += 1
 
-        risk_score = 0
-        if sev_counts["CRITICAL"] > 0:
-            risk_score = min(100, 80 + sev_counts["CRITICAL"] * 5)
-        elif sev_counts["HIGH"] > 0:
-            risk_score = min(79, 50 + sev_counts["HIGH"] * 5)
-        elif sev_counts["MEDIUM"] > 0:
-            risk_score = min(49, 20 + sev_counts["MEDIUM"] * 5)
-        elif sev_counts["LOW"] > 0:
-            risk_score = min(19, 5 + sev_counts["LOW"] * 2)
-
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         target = f"{owner}/{repo}"
@@ -880,35 +769,10 @@ class GitHubApp:
                 "false_positives_filtered": false_positives_count,
                 "active_leaks": len(verified_leaks),
                 "live_validated": live_validated_count,
-                "risk_score": risk_score,
+                "risk_score": risk_score(sev_counts),
             },
+            "unscanned": unscanned,
             "severity_breakdown": sev_counts,
             "leak_type_breakdown": type_counts,
             "events": verified_leaks,
         }
-
-    def _empty_report(
-        self, owner: str, repo: str, pr_number: int, head_sha: str
-    ) -> dict:
-        """
-        Genera un reporte vacío cuando no hay archivos para escanear.
-
-        Args:
-            owner: Propietario del repositorio.
-            repo: Nombre del repositorio.
-            pr_number: Número del Pull Request.
-            head_sha: SHA del commit HEAD.
-
-        Returns:
-            Diccionario de reporte vacío con métricas en cero.
-        """
-        return self._build_report(
-            owner=owner,
-            repo=repo,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            files_scanned=0,
-            false_positives_count=0,
-            verified_leaks=[],
-            live_validated_count=0,
-        )

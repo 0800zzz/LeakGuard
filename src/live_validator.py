@@ -1,5 +1,5 @@
 """
-LiveValidator — Módulo de Validación en Vivo de Secretos para LeakGuard SIEM™.
+LiveValidator — Módulo de Validación en Vivo de Secretos para LeakGuard.
 
 Verifica si los secretos detectados por el scanner siguen activos, fueron revocados,
 o no se pueden determinar. Cada validador contacta la API del proveedor correspondiente
@@ -10,11 +10,9 @@ con timeouts estrictos (≤5s) y NUNCA envía el secreto a servicios de logging 
     la validez del token. Nunca se reenvía el secreto a ningún otro destino.
 """
 
-import os
 import re
 import json
 import socket
-import ssl
 import datetime
 import urllib.request
 import urllib.parse
@@ -33,7 +31,7 @@ _HTTP_TIMEOUT: int = 5
 
 class LiveValidator:
     """
-    Motor de validación en vivo de secretos detectados por LeakGuard SIEM™.
+    Motor de validación en vivo de secretos detectados por LeakGuard.
     Contacta las APIs de cada proveedor (GitHub, Slack, Stripe, OpenAI, AWS, Twilio)
     o intenta conexión TCP para URIs de base de datos, y devuelve el estado actual
     del secreto: ACTIVE, REVOKED, UNKNOWN o ERROR.
@@ -285,7 +283,7 @@ class LiveValidator:
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "LeakGuard-SIEM-LiveValidator/1.0",
+                    "User-Agent": "LeakGuard-LiveValidator/1.0",
                 },
             )
             with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
@@ -387,7 +385,7 @@ class LiveValidator:
                     "Authorization": f"Bearer {key}",
                 },
             )
-            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT):
                 return {
                     "validation_status": "ACTIVE",
                     "validation_details": (
@@ -435,7 +433,7 @@ class LiveValidator:
                     "Authorization": f"Bearer {key}",
                 },
             )
-            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT):
                 return {
                     "validation_status": "ACTIVE",
                     "validation_details": (

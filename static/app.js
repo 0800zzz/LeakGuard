@@ -1,4 +1,7 @@
-// LeakGuard SIEM™ // Frontend Logic & Chart Rendering
+// LeakGuard // Frontend Logic & Chart Rendering
+
+// Todo texto que venga de un repo escaneado o del modelo pasa por acá antes de innerHTML.
+const esc = (value) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 let currentScanData = null;
 let activeModalLeak = null;
@@ -23,7 +26,7 @@ function setupEventListeners() {
             activeModalLeak.status = "RESOLVED";
             closeModal();
             renderTable(currentScanData.events);
-            alert("✔ SOC Ticket cerrado exitosamente. Historial Git y clave IAM actualizados en registro.");
+            alert("Hallazgo ocultado en esta sesión. Revocar la clave y limpiar el historial de Git sigue siendo un paso manual.");
         }
     });
 
@@ -45,7 +48,7 @@ async function fetchLatestScan() {
             updateDashboard(currentScanData);
         }
     } catch (err) {
-        console.error("Error cargando datos del SIEM:", err);
+        console.error("Error cargando datos:", err);
     }
 }
 
@@ -64,7 +67,10 @@ async function triggerLiveScan() {
     }, 250);
 
     try {
-        const response = await fetch("/api/scan/trigger", { method: "POST" });
+        const response = await fetch("/api/scan/trigger", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+        });
         clearInterval(interval);
         progressFill.style.width = "100%";
 
@@ -117,7 +123,7 @@ function updateDashboard(data) {
     // 3. Leak Types Matrix (Barritas de progreso)
     renderLeakTypes(data.leak_type_breakdown || {});
 
-    // 4. SIEM Table
+    // 4. Tabla de hallazgos
     renderTable(data.events || []);
 }
 
@@ -139,7 +145,7 @@ function renderLeakTypes(typesDict) {
         row.className = "leak-type-row";
         row.innerHTML = `
             <div class="type-info">
-                <span>${typeName}</span>
+                <span>${esc(typeName)}</span>
                 <span style="color: ${color}; font-weight: 700;">${count} detections (${percentage}%)</span>
             </div>
             <div class="type-bar-bg">
@@ -176,11 +182,11 @@ function renderTable(events) {
         const sevLower = ev.severity.toLowerCase();
 
         tr.innerHTML = `
-            <td><span class="badge ${sevLower}">${ev.severity}</span></td>
-            <td style="font-weight: 600;">${ev.leak_type}</td>
-            <td><span class="code-font">${ev.file_path}:${ev.line_number}</span></td>
-            <td style="font-family: var(--font-mono); color: #e2e8f0;">${ev.masked_secret}</td>
-            <td style="font-family: var(--font-mono); color: var(--text-secondary);">${ev.entropy} bits</td>
+            <td><span class="badge ${esc(sevLower)}">${esc(ev.severity)}</span></td>
+            <td style="font-weight: 600;">${esc(ev.leak_type)}</td>
+            <td><span class="code-font">${esc(ev.file_path)}:${esc(ev.line_number)}</span></td>
+            <td style="font-family: var(--font-mono); color: #e2e8f0;">${esc(ev.masked_secret)}</td>
+            <td style="font-family: var(--font-mono); color: var(--text-secondary);">${esc(ev.entropy)} bits</td>
             <td style="color: var(--color-low); font-weight: 700;">${Math.round(ev.confidence * 100)}%</td>
             <td>
                 <button class="btn-action" onclick="openRemediationModal('${ev.id}')">📋 REMEDIATE</button>

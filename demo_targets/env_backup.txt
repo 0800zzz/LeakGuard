@@ -5,5 +5,7 @@ SLACK_BOT_TOKEN=xoxb-EXAMPLE-FAKE-TOKEN-FOR-DEMO-ONLY
 TWILIO_ACCOUNT_SID=ACexampleexampleexampleexample00
 TWILIO_AUTH_TOKEN=EXAMPLEFAKEAUTHTOKEN000000000000
 
-# El scanner también detecta claves privadas (RSA/PGP/OpenSSH) por su cabecera
-# "-----BEGIN ... PRIVATE KEY-----"; ver el patrón en src/scanner.py.
+# Clave privada inventada: el contenido no es una clave válida.
+-----BEGIN RSA PRIVATE KEY-----
+bm8gZXMgdW5hIGNsYXZlIHJlYWwsIHNvbG8gdW5hIGRlbW8gZGUgTGVha0d1YXJk
+-----END RSA PRIVATE KEY-----

@@ -1,1 +1,1 @@
-# LeakGuard SIEM™ Package
+# LeakGuard Package
